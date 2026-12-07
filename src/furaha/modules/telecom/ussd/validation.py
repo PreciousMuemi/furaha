@@ -43,8 +43,8 @@ def validate_short(value: str, label: str, maximum: int = 60) -> str:
     return clean_text(value, label, 2, maximum)
 
 
-def validate_description(value: str) -> str:
-    return clean_text(value, "Duties", 5, 200)
+def validate_description(value: str, maximum: int = 200) -> str:
+    return clean_text(value, "Duties", 5, maximum)
 
 
 def validate_integer(
@@ -59,6 +59,8 @@ def validate_integer(
 
 
 def validate_work_date(value: str) -> date:
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value.strip()):
+        raise InvalidInput("Use date format YYYY-MM-DD.")
     try:
         parsed = datetime.strptime(value.strip(), "%Y-%m-%d").date()
     except ValueError as error:

@@ -4,7 +4,7 @@ import os
 class UssdMenuService:
     @staticmethod
     def _format(prefix: str, message: str) -> str:
-        max_length = int(os.getenv("USSD_MAX_RESPONSE_LENGTH", "182"))
+        max_length = max(8, int(os.getenv("USSD_MAX_RESPONSE_LENGTH", "182")))
         max_content = max(1, max_length - len(prefix) - 1)
         content = " ".join(message.split())
         if len(content) > max_content:

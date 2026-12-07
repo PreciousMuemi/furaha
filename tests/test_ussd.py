@@ -15,6 +15,7 @@ from furaha.models import (
     VerificationStatus,
 )
 from furaha.modules.applications.service import ApplicationService
+from furaha.modules.telecom.ussd.menu_service import UssdMenuService
 
 
 def callback(client, session_id: str, phone: str, text: str):
@@ -147,10 +148,21 @@ def test_confirmed_employer_job_is_published_only_after_confirmation(
         "2",
     ]
     response = input_text(client, "job-posting", "254722222222", answers)
-    assert response.text.startswith("CON Farm assistant")
+    assert response.text.startswith("CON Job: Farm assistant")
     with db_factory() as db:
         assert db.scalar(select(Job.id)) is None
-    response = callback(client, "job-posting", "254722222222", "*".join(answers + ["1"]))
+    review_text = "*".join(answers + ["1"])
+    response = callback(client, "job-posting", "254722222222", review_text)
+    assert "Duties: Harvest vegetables" in response.text
+    with db_factory() as db:
+        assert db.scalar(select(Job.id)) is None
+    review_text += "*1"
+    response = callback(client, "job-posting", "254722222222", review_text)
+    assert "1 Publish 2 Cancel" in response.text
+    with db_factory() as db:
+        assert db.scalar(select(Job.id)) is None
+    review_text += "*1"
+    response = callback(client, "job-posting", "254722222222", review_text)
     assert response.text == "END Job published."
     with db_factory() as db:
         job = db.scalar(select(Job))
@@ -229,6 +241,12 @@ def test_invalid_menu_choice_and_invalid_phone_are_ended_safely(client):
     assert bad_phone.text == "END Invalid Kenyan phone number."
 
 
+def test_ussd_responses_respect_character_limit():
+    response = UssdMenuService.con("x" * 500)
+    assert response.startswith("CON ")
+    assert len(response) <= 182
+
+
 def test_expired_session_is_persisted_and_ended(client, db_factory, factories):
     create_worker, _, _, _ = factories
     with db_factory() as db:
@@ -262,6 +280,24 @@ def test_duplicate_callback_returns_cached_response(client, db_factory, factorie
     assert retry.text == first.text
     with db_factory() as db:
         assert len(list(db.scalars(select(UssdSession)))) == 1
+
+
+def test_late_duplicate_callback_does_not_end_active_session(client, db_factory, factories):
+    create_worker, create_employer, create_job, _ = factories
+    with db_factory() as db:
+        create_worker(db)
+        employer = create_employer(db)
+        create_job(db, employer)
+        db.commit()
+    callback(client, "late-duplicate", "254712345678", "")
+    categories = callback(client, "late-duplicate", "254712345678", "2")
+    jobs = callback(client, "late-duplicate", "254712345678", "2*1")
+    retry = callback(client, "late-duplicate", "254712345678", "2")
+    assert categories.text.startswith("CON Job categories:")
+    assert jobs.text.startswith("CON Available:")
+    assert retry.text.startswith("CON Available:")
+    details = callback(client, "late-duplicate", "254712345678", "2*1*1")
+    assert details.text.startswith("CON 1 Apply 2 Back. Farm assistant")
 
 
 def test_unrelated_employer_cannot_offer_worker(db_factory, factories):

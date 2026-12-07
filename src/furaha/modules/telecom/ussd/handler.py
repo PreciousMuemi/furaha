@@ -1,4 +1,5 @@
 from datetime import date, datetime, timezone
+from hashlib import sha256
 from typing import Callable
 
 from sqlalchemy.exc import IntegrityError
@@ -10,6 +11,7 @@ from furaha.models import (
     BookingStatus,
     EmployerProfile,
     Job,
+    JobStatus,
     Role,
     SessionStatus,
     VerificationStatus,
@@ -71,15 +73,15 @@ COLLECTIONS: dict[str, list[tuple[str, str, Validator]]] = {
         ),
     ],
     "job_posting": [
-        ("title", "Job title:", lambda value: validate_short(value, "Title", 80)),
-        ("category", "Job category:", lambda value: validate_short(value, "Category", 50)),
-        ("description", "Duties:", validate_description),
-        ("county", "County:", validate_place),
-        ("town", "Town:", validate_place),
-        ("landmark", "Landmark:", lambda value: validate_short(value, "Landmark", 80)),
+        ("title", "Job title:", lambda value: validate_short(value, "Title", 28)),
+        ("category", "Job category:", lambda value: validate_short(value, "Category", 16)),
+        ("description", "Duties:", lambda value: validate_description(value, 80)),
+        ("county", "County:", lambda value: validate_short(value, "County", 16)),
+        ("town", "Town:", lambda value: validate_short(value, "Town", 16)),
+        ("landmark", "Landmark:", lambda value: validate_short(value, "Landmark", 16)),
         ("payment_kes", "Payment in KES:", lambda value: validate_integer(value, "Payment", 1, 500000)),
         ("work_date", "Work date (YYYY-MM-DD):", validate_work_date),
-        ("duration", "Duration (e.g. 2 days):", lambda value: validate_short(value, "Duration", 40)),
+        ("duration", "Duration (e.g. 2 days):", lambda value: validate_short(value, "Duration", 16)),
         (
             "workers_required",
             "Number of workers:",
@@ -102,27 +104,35 @@ class UssdHandler:
             phone = normalize_ke_phone(phone_number)
         except InvalidInput:
             return Menu.end("Invalid Kenyan phone number.")
-        if not session_id or len(session_id) > 100 or len(text) > 1000:
+        if (
+            not session_id
+            or len(session_id) > 100
+            or not service_code
+            or len(service_code) > 40
+            or len(text) > 1000
+        ):
             return Menu.end("Invalid USSD session.")
 
         now = datetime.now(timezone.utc)
+        text_hash = sha256(text.encode("utf-8")).hexdigest()
         session = UssdSessionService.get_for_update(db, session_id)
         if session and session.phone_number != phone:
             return Menu.end("Invalid USSD session.")
         if session and UssdSessionService.is_expired(session, now):
             session.status = SessionStatus.EXPIRED
+            session.answers = {}
             response = Menu.end("Session expired. Dial again to restart.")
-            session.last_text = text
+            session.last_text_hash = text_hash
             session.last_response = response
             db.commit()
             return response
         if session and session.status == SessionStatus.ENDED:
-            if session.last_text == text and session.last_response:
+            if session.last_text_hash == text_hash and session.last_response:
                 return session.last_response
             return Menu.end("Session ended. Dial again to restart.")
         if session and session.status == SessionStatus.EXPIRED:
             return Menu.end("Session expired. Dial again to restart.")
-        if session and session.last_text == text and session.last_response:
+        if session and session.last_text_hash == text_hash and session.last_response:
             return session.last_response
 
         if not session:
@@ -130,11 +140,12 @@ class UssdHandler:
             db.add(session)
 
         response = self._advance(db, session, phone, text)
-        session.last_text = text
+        session.last_text_hash = text_hash
         session.last_response = response
         session.expires_at = UssdSessionService.expiry_time(now)
         if response.startswith("END "):
             session.status = SessionStatus.ENDED
+            session.answers = {}
         try:
             db.commit()
         except IntegrityError:
@@ -143,7 +154,7 @@ class UssdHandler:
             if (
                 existing
                 and existing.phone_number == phone
-                and existing.last_text == text
+                and existing.last_text_hash == text_hash
                 and existing.last_response
             ):
                 return existing.last_response
@@ -157,8 +168,8 @@ class UssdHandler:
                 return response
 
         tokens = [] if not text else text.split("*")
-        if len(tokens) < session.processed_tokens:
-            return Menu.end("Invalid session input. Dial again to restart.")
+        if tokens and len(tokens) <= session.processed_tokens:
+            return session.last_response or Menu.end("Session already advanced.")
         response = Menu.con("Please choose an option.")
         for index in range(session.processed_tokens, len(tokens)):
             session.processed_tokens = index + 1
@@ -190,6 +201,29 @@ class UssdHandler:
         step = session.current_step
         if step == "job_confirmation":
             return self._confirm_job_posting(db, session, phone, value)
+        if step == "job_review_summary":
+            if value == "2":
+                return self._finish_with_message(session, "Job posting cancelled.")
+            if value == "1":
+                session.current_step = "job_review_details"
+                answers = session.answers
+                return Menu.con(
+                    f"Duties: {answers['description']} Loc: {answers['county']}, "
+                    f"{answers['town']} {answers['landmark']}. 1 Next 2 Cancel"
+                )
+            return Menu.con("Invalid choice. 1 Next 2 Cancel")
+        if step == "job_review_details":
+            if value == "2":
+                return self._finish_with_message(session, "Job posting cancelled.")
+            if value == "1":
+                session.current_step = "job_confirmation"
+                answers = session.answers
+                return Menu.con(
+                    f"KES {answers['payment_kes']}, {answers['work_date']}, "
+                    f"{answers['duration']}, {answers['workers_required']} worker(s). "
+                    "1 Publish 2 Cancel"
+                )
+            return Menu.con("Invalid choice. 1 Next 2 Cancel")
         if step == "registration_choice":
             if value == "1":
                 return self._begin_collection(session, "worker_registration")
@@ -281,8 +315,10 @@ class UssdHandler:
             )
             return self._finish_with_message(session, "Profile updated.")
         if flow == "job_posting":
-            session.current_step = "job_confirmation"
-            return Menu.con(f"{self._job_summary(values)} 1 Confirm 2 Cancel")
+            session.current_step = "job_review_summary"
+            return Menu.con(
+                f"Job: {values['title']} ({values['category']}). 1 Next 2 Cancel"
+            )
         return self._finish_with_error(session, "Session state unavailable.")
 
     def _finish_with_message(self, session, message: str) -> str:
@@ -295,19 +331,11 @@ class UssdHandler:
         session.status = SessionStatus.ENDED
         return Menu.end(message)
 
-    @staticmethod
-    def _job_summary(values: dict) -> str:
-        return (
-            f"{values['title']} {values['category']} {values['town']} "
-            f"KES {values['payment_kes']} on {values['work_date']} "
-            f"{values['workers_required']} worker(s)."
-        )
-
     def _confirm_job_posting(self, db: Session, session, phone: str, value: str) -> str:
         if value == "2":
             return self._finish_with_message(session, "Job posting cancelled.")
         if value != "1":
-            return Menu.con("Invalid choice. 1 Confirm 2 Cancel")
+            return Menu.con("Invalid choice. 1 Publish 2 Cancel")
         employer = self._employer(db, phone)
         if not employer:
             return self._finish_with_error(session, "Employer profile unavailable.")
@@ -413,8 +441,9 @@ class UssdHandler:
         session.answers = answers
         session.current_step = "worker_job_action"
         return Menu.con(
-            f"{job.title} {job.category}, {job.county}, {job.town}. KES {job.payment_kes}, "
-            f"{job.work_date.isoformat()}, {job.duration}. 1 Apply 2 Back"
+            f"1 Apply 2 Back. {job.title} {job.category}, {job.county}, "
+            f"{job.town} ({job.landmark}), KES {job.payment_kes}, "
+            f"{job.work_date.isoformat()}, {job.duration}."
         )
 
     def _worker_job_action(self, db: Session, session, phone: str, value: str) -> str:
@@ -486,7 +515,7 @@ class UssdHandler:
         else:
             action = "No further action"
         return Menu.con(
-            f"{job.title}, {job.town}, KES {job.payment_kes}, "
+            f"{job.title}, {job.county}/{job.town} {job.landmark}, KES {job.payment_kes}, "
             f"{job.work_date.isoformat()}, {booking.status.value}. {action}"
         )
 
@@ -617,6 +646,8 @@ class UssdHandler:
     def _show_jobs_to_staff(self, db: Session, session, employer_id: int) -> str:
         jobs = []
         for job in JobService.get_for_employer(db, employer_id):
+            if job.status != JobStatus.ACTIVE:
+                continue
             applicants = ApplicationService.list_for_employer_job(db, employer_id, job.id)
             if any(application.status == ApplicationStatus.PENDING for application in applicants):
                 jobs.append(job)

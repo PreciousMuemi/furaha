@@ -131,7 +131,11 @@ class ApplicationService:
         if not candidate:
             raise ValueError("This offer is no longer available.")
         job = db.scalar(select(Job).where(Job.id == candidate.job_id).with_for_update())
-        if not job:
+        if (
+            not job
+            or job.status != JobStatus.ACTIVE
+            or job.employer.verification_status != VerificationStatus.VERIFIED
+        ):
             raise ValueError("This job is no longer available.")
         application = db.scalar(
             select(Application)

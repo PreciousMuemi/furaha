@@ -1,0 +1,2 @@
+"""Furaha application package."""
+
